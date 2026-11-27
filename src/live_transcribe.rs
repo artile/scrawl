@@ -1,11 +1,18 @@
-//! Transcribing while recording (`"experiments": {"liveTranscribe": true}`, Apple Speech only).
+//! Transcribing while recording: Apple Speech with `"experiments": {"liveTranscribe": true}`, or
+//! the user's own program with `"transcriber": "command"` and `"liveTranscribeCommand"` set.
 //!
-//! A long-lived `scrawl-helper transcribe-stream` gets the microphone's 16 kHz samples, quantized
+//! A long-lived `scrawl-helper transcribe-stream` (or the live command) gets the microphone's 16 kHz samples, quantized
 //! exactly as `audio.wav` will store them, about every 160 ms, and keeps SpeechAnalyzer's
 //! finalized results. At finish the samples it hasn't had are sent from the finished WAV and only
 //! that tail is left to transcribe, so the words and times are the WAV's own. Anything wrong (the
 //! helper fails, the model isn't installed, it lost samples or took too long) returns an error and
-//! the caller transcribes the WAV as before.
+//! the caller transcribes the WAV as before (the command transcriber runs `transcribeCommand`).
+//!
+//! The live command speaks the helper's line protocol: `{"ready":true,"model":…}`, then any
+//! number of `{"segment":{t0,t1,text},"words":[…]}` (final) and `{"partial":{t0,t1,text}}`
+//! (shown nowhere, only timed for the log), and `{"done":true,"samples":N}` after stdin ends.
+//! As with `transcribeCommand`, nothing it prints or is given reaches the log: its stderr is
+//! discarded and every failure is a fixed reason.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -25,16 +32,32 @@ const FEED_EVERY: Duration = Duration::from_millis(160);
 /// with speech in real time, so the tail normally takes well under 100 ms; a model still loading
 /// when a short recording ends takes longer, as it would after the recording too.
 const TAIL_TIMEOUT: Duration = Duration::from_secs(6);
+/// The live command may load its model when the recording starts; a short recording can end
+/// before that's done, and its last chunk can be up to ~15 s of audio.
+const COMMAND_TAIL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Whether recordings should start a live transcription now. It streams to `scrawl-helper`'s
 /// SpeechAnalyzer, so only on macOS (Windows transcribes after the recording).
 pub fn wanted() -> bool {
+    use crate::transcribe::Engine;
     cfg!(target_os = "macos")
-        && crate::handoff::experiment(crate::handoff::LIVE_TRANSCRIBE)
-        && crate::transcribe::Engine::preferred() == crate::transcribe::Engine::Apple
+        && match Engine::preferred() {
+            Engine::Apple => crate::handoff::experiment(crate::handoff::LIVE_TRANSCRIBE),
+            Engine::Command => crate::handoff::live_transcribe_command().is_ok(),
+            Engine::Hex => false,
+        }
+}
+
+/// Who transcribes the stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Apple,
+    /// The live command; its program's file name, as in `source: "command:<name>"`.
+    Command(String),
 }
 
 pub struct Live {
+    kind: Kind,
     stop: Arc<AtomicBool>,
     feeder: Option<JoinHandle<Result<Feeding>>>,
 }
@@ -44,6 +67,7 @@ struct Feeding {
     stdin: Option<ChildStdin>,
     fed: usize,
     lines: Receiver<Line>,
+    started: Instant,
 }
 
 impl Drop for Feeding {
@@ -64,18 +88,25 @@ enum Event {
     Ready {
         #[allow(dead_code)]
         ready: bool,
-        locale: String,
+        #[serde(default)]
+        locale: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
     },
     Result {
         segment: TranscriptSegment,
         #[serde(default)]
         words: Vec<WordTiming>,
     },
+    Partial {
+        partial: TranscriptSegment,
+    },
 }
 
 enum Line {
-    Event(Event),
-    /// stdout closed; the helper's stderr.
+    /// An event and when it was read.
+    Event(Event, Instant),
+    /// stdout closed; the helper's stderr (empty for a live command).
     Closed(String),
 }
 
@@ -85,6 +116,11 @@ pub struct Finished {
     pub transcript: TranscriptData,
     pub tail_ms: u64,
     pub streamed_samples: usize,
+    /// Since the stream started: when the model said it was ready, and when the first partial
+    /// and first final result arrived, with how much audio each covered (`t1`), in ms.
+    pub ready_ms: Option<u64>,
+    pub first_partial: Option<(u64, u64)>,
+    pub first_result: Option<(u64, u64)>,
 }
 
 impl Live {
@@ -92,24 +128,39 @@ impl Live {
     /// recording stops) to a new helper. Nothing here blocks: the helper starts on the feeder
     /// thread.
     pub fn start(samples: Arc<Mutex<Vec<f32>>>) -> Result<Self> {
+        if crate::transcribe::Engine::preferred() == crate::transcribe::Engine::Command {
+            let program = crate::handoff::live_transcribe_command()?;
+            let argv = program.argv();
+            let mut command = Command::new(&argv[0]);
+            command.args(&argv[1..]);
+            return Self::start_with(command, samples, Kind::Command(program.name()));
+        }
         let mut command = Command::new(crate::helper::path()?);
         command.arg("transcribe-stream");
         command.args(crate::speech_model::locale_args());
-        Self::start_with(command, samples)
+        Self::start_with(command, samples, Kind::Apple)
     }
 
-    fn start_with(mut command: Command, samples: Arc<Mutex<Vec<f32>>>) -> Result<Self> {
+    pub fn kind(&self) -> &Kind {
+        &self.kind
+    }
+
+    fn start_with(mut command: Command, samples: Arc<Mutex<Vec<f32>>>, kind: Kind) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let feeder_stop = Arc::clone(&stop);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(match kind {
+                Kind::Apple => Stdio::piped(),
+                Kind::Command(_) => Stdio::null(),
+            });
         let feeder = std::thread::Builder::new()
             .name("scrawl-live-transcribe".into())
             .spawn(move || feed(command, &samples, &feeder_stop))
             .context("Could not spawn the live transcription thread")?;
         Ok(Self {
+            kind,
             stop,
             feeder: Some(feeder),
         })
@@ -118,7 +169,11 @@ impl Live {
     /// Sends what the helper hasn't had of `wav_bytes` (the recording's `audio.wav`), ends its
     /// input and collects the transcript.
     pub fn finish(mut self, wav_bytes: &[u8]) -> Result<Finished> {
-        self.finish_within(wav_bytes, TAIL_TIMEOUT)
+        let timeout = match self.kind {
+            Kind::Apple => TAIL_TIMEOUT,
+            Kind::Command(_) => COMMAND_TAIL_TIMEOUT,
+        };
+        self.finish_within(wav_bytes, timeout)
     }
 
     fn finish_within(&mut self, wav_bytes: &[u8], timeout: Duration) -> Result<Finished> {
@@ -139,21 +194,35 @@ impl Live {
                 .context("The live transcriber stopped")?;
         }
         let deadline = finishing + timeout;
-        let mut locale = None;
+        let since = |at: Instant| at.duration_since(feeding.started).as_millis() as u64;
+        let mut ready: Option<(Option<String>, Option<String>)> = None;
+        let mut ready_ms = None;
+        let mut first_partial = None;
+        let mut first_result = None;
         let mut segments = Vec::new();
         let mut words = Vec::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match feeding.lines.recv_timeout(left) {
-                Ok(Line::Event(Event::Ready { locale: l, .. })) => locale = Some(l),
-                Ok(Line::Event(Event::Result {
-                    segment,
-                    words: more,
-                })) => {
+                Ok(Line::Event(Event::Ready { locale, model, .. }, at)) => {
+                    ready = Some((locale, model));
+                    ready_ms = Some(since(at));
+                }
+                Ok(Line::Event(Event::Partial { partial }, at)) => {
+                    first_partial.get_or_insert((since(at), partial.t1));
+                }
+                Ok(Line::Event(
+                    Event::Result {
+                        segment,
+                        words: more,
+                    },
+                    at,
+                )) => {
+                    first_result.get_or_insert((since(at), segment.t1));
                     segments.push(segment);
                     words.extend(more);
                 }
-                Ok(Line::Event(Event::Done { samples: heard, .. })) => {
+                Ok(Line::Event(Event::Done { samples: heard, .. }, _)) => {
                     ensure!(
                         heard == samples.len(),
                         "the live transcriber heard {heard} samples of {}",
@@ -161,10 +230,13 @@ impl Live {
                     );
                     break;
                 }
-                Ok(Line::Closed(stderr)) => bail!(
-                    "the live transcriber stopped: {}",
-                    stderr.trim().trim_start_matches("scrawl-helper: ")
-                ),
+                Ok(Line::Closed(stderr)) => match self.kind {
+                    Kind::Apple => bail!(
+                        "the live transcriber stopped: {}",
+                        stderr.trim().trim_start_matches("scrawl-helper: ")
+                    ),
+                    Kind::Command(_) => bail!("the live command stopped before it was done"),
+                },
                 Err(RecvTimeoutError::Timeout) => {
                     bail!(
                         "the live transcriber took over {} s to finish",
@@ -174,11 +246,23 @@ impl Live {
                 Err(RecvTimeoutError::Disconnected) => bail!("the live transcriber vanished"),
             }
         }
-        let locale = locale.context("the live transcriber never said it was ready")?;
+        let (locale, model) = ready.context("the live transcriber never said it was ready")?;
+        let transcript = match &self.kind {
+            Kind::Apple => transcript(
+                "speech-analyzer".into(),
+                Some(format!("SpeechTranscriber {}", locale.unwrap_or_default())),
+                segments,
+                words,
+            ),
+            Kind::Command(name) => transcript(format!("command:{name}"), model, segments, words),
+        };
         Ok(Finished {
-            transcript: transcript(&locale, segments, words),
+            transcript,
             tail_ms: finishing.elapsed().as_millis() as u64,
             streamed_samples: streamed,
+            ready_ms,
+            first_partial,
+            first_result,
         })
     }
 
@@ -200,17 +284,27 @@ impl Drop for Live {
     }
 }
 
-/// As `helper::transcribe` builds it from the batch helper's output.
+/// As `helper::transcribe` (or `command_transcriber`) builds it from the batch output. Without
+/// word times (a command may send none) the transcript is marked estimated.
 fn transcript(
-    locale: &str,
+    source: String,
+    model: Option<String>,
     mut segments: Vec<TranscriptSegment>,
     mut words: Vec<WordTiming>,
 ) -> TranscriptData {
     segments.sort_by_key(|s| s.t0);
     words.sort_by_key(|w| w.t0);
+    segments.retain(|s| !s.text.trim().is_empty());
+    let estimated = words.is_empty() && !segments.is_empty();
+    if estimated {
+        words = segments
+            .iter()
+            .flat_map(|s| crate::hex::spread_words(&s.text, s.t0, s.t1).1)
+            .collect();
+    }
     TranscriptData {
-        source: "speech-analyzer".into(),
-        model: Some(format!("SpeechTranscriber {locale}")),
+        source,
+        model,
         text: segments
             .iter()
             .map(|s| s.text.as_str())
@@ -218,7 +312,7 @@ fn transcript(
             .join(" "),
         segments,
         words,
-        estimated: false,
+        estimated,
         missing: None,
     }
 }
@@ -226,10 +320,10 @@ fn transcript(
 fn feed(mut command: Command, samples: &Mutex<Vec<f32>>, stop: &AtomicBool) -> Result<Feeding> {
     let mut child = command
         .spawn()
-        .context("Could not start scrawl-helper transcribe-stream")?;
+        .context("Could not start the live transcriber")?;
     let stdin = child.stdin.take().context("No helper stdin")?;
     let stdout = child.stdout.take().context("No helper stdout")?;
-    let mut stderr = child.stderr.take().context("No helper stderr")?;
+    let mut stderr = child.stderr.take();
     let (sender, lines) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("scrawl-live-transcribe-out".into())
@@ -238,7 +332,7 @@ fn feed(mut command: Command, samples: &Mutex<Vec<f32>>, stop: &AtomicBool) -> R
                 let Ok(line) = line else { break };
                 match serde_json::from_str::<Event>(&line) {
                     Ok(event) => {
-                        let _ = sender.send(Line::Event(event));
+                        let _ = sender.send(Line::Event(event, Instant::now()));
                     }
                     Err(error) => crate::capture::scrawl_log(format!(
                         "Live transcription: unreadable line ({error})"
@@ -246,7 +340,9 @@ fn feed(mut command: Command, samples: &Mutex<Vec<f32>>, stop: &AtomicBool) -> R
                 }
             }
             let mut message = String::new();
-            let _ = stderr.read_to_string(&mut message);
+            if let Some(stderr) = stderr.as_mut() {
+                let _ = stderr.read_to_string(&mut message);
+            }
             let _ = sender.send(Line::Closed(message));
         })
         .context("Could not spawn the live transcription reader")?;
@@ -255,6 +351,7 @@ fn feed(mut command: Command, samples: &Mutex<Vec<f32>>, stop: &AtomicBool) -> R
         stdin: Some(stdin),
         fed: 0,
         lines,
+        started: Instant::now(),
     };
     let mut bytes = Vec::new();
     while !stop.load(Ordering::Acquire) {
@@ -361,7 +458,7 @@ mod tests {
             r#"{READY}; n=$(wc -c | tr -d ' '); echo '{{"segment":{{"t0":900,"t1":1500,"text":"Look here."}},"words":[{{"t0":900,"t1":1200,"text":"Look"}},{{"t0":1200,"t1":1500,"text":"here."}}]}}'; echo '{{"segment":{{"t0":60,"t1":600,"text":"Okay,"}},"words":[{{"t0":60,"t1":600,"text":"Okay,"}}]}}'; echo "{{\"done\":true,\"samples\":$((n / 2))}}""#
         );
         let buffer = Arc::new(Mutex::new(vec![0.25_f32; 4_000]));
-        let mut live = Live::start_with(fake(&script), Arc::clone(&buffer)).unwrap();
+        let mut live = Live::start_with(fake(&script), Arc::clone(&buffer), Kind::Apple).unwrap();
         std::thread::sleep(Duration::from_millis(250));
         let mut all = vec![0.25_f32; 4_000];
         all.extend([-0.5_f32; 1_000]);
@@ -394,7 +491,7 @@ mod tests {
             out.display()
         );
         let buffer = Arc::new(Mutex::new(vec![0.5_f32, -0.25]));
-        let mut live = Live::start_with(fake(&script), Arc::clone(&buffer)).unwrap();
+        let mut live = Live::start_with(fake(&script), Arc::clone(&buffer), Kind::Apple).unwrap();
         std::thread::sleep(Duration::from_millis(250));
         buffer.lock().unwrap().clear();
         let recording = [0.5_f32, -0.25, 1.5];
@@ -410,32 +507,75 @@ mod tests {
     #[test]
     fn a_failing_helper_or_lost_samples_is_an_error() {
         let buffer = || Arc::new(Mutex::new(vec![0.1_f32; 320]));
-        let failed = Live::start_with(
-            fake("echo 'scrawl-helper: the speech model isnt installed' >&2; exit 1"),
-            buffer(),
-        )
+        let failed = Live::start_with(fake("echo 'scrawl-helper: the speech model isnt installed' >&2; exit 1"), buffer(), Kind::Apple)
         .unwrap()
         .finish_within(&wav(&[0.1; 320]), Duration::from_secs(5));
         assert!(failed.is_err());
 
         let short = format!(r#"{READY}; cat > /dev/null; echo '{{"done":true,"samples":7}}'"#);
-        let lost = Live::start_with(fake(&short), buffer())
+        let lost = Live::start_with(fake(&short), buffer(), Kind::Apple)
             .unwrap()
             .finish_within(&wav(&[0.1; 320]), Duration::from_secs(5));
         assert!(lost.unwrap_err().to_string().contains("heard 7 samples"));
 
-        let hung = Live::start_with(
-            fake(&format!("{READY}; cat > /dev/null; sleep 30")),
-            buffer(),
-        )
+        let hung = Live::start_with(fake(&format!("{READY}; cat > /dev/null; sleep 30")), buffer(), Kind::Apple)
         .unwrap()
         .finish_within(&wav(&[0.1; 320]), Duration::from_millis(300));
         assert!(hung.unwrap_err().to_string().contains("to finish"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_live_command_names_its_program_and_its_model_and_partials_are_only_timed() {
+        let script = r#"echo 'secret words on stderr' >&2; echo '{"ready":true,"model":"Pro live"}'; echo '{"partial":{"t0":0,"t1":1000,"text":"Prv"}}'; n=$(wc -c | tr -d ' '); echo '{"segment":{"t0":100,"t1":900,"text":"Привіт."},"words":[{"t0":100,"t1":900,"text":"Привіт."}]}'; echo "{\"done\":true,\"samples\":$((n / 2))}""#;
+        let buffer = Arc::new(Mutex::new(vec![0.25_f32; 4_000]));
+        let mut live = Live::start_with(
+            fake(script),
+            Arc::clone(&buffer),
+            Kind::Command("fv-scrawl-live".into()),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        let done = live
+            .finish_within(&wav(&vec![0.25_f32; 4_000]), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(done.transcript.source, "command:fv-scrawl-live");
+        assert_eq!(done.transcript.model.as_deref(), Some("Pro live"));
+        assert_eq!(done.transcript.text, "Привіт.");
+        assert!(!done.transcript.estimated);
+        assert_eq!(done.first_partial.map(|p| p.1), Some(1000));
+        assert_eq!(done.first_result.map(|p| p.1), Some(900));
+        assert!(done.ready_ms.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_live_command_without_words_is_estimated_and_its_stderr_never_shows() {
+        let kind = || Kind::Command("stt".into());
+        let script = r#"echo '{"ready":true}'; n=$(wc -c | tr -d ' '); echo '{"segment":{"t0":0,"t1":1000,"text":"two words"}}'; echo "{\"done\":true,\"samples\":$((n / 2))}""#;
+        let done = Live::start_with(fake(script), Arc::new(Mutex::new(vec![0.1_f32; 320])), kind())
+            .unwrap()
+            .finish_within(&wav(&[0.1; 320]), Duration::from_secs(5))
+            .unwrap();
+        assert!(done.transcript.estimated);
+        assert_eq!(done.transcript.words.len(), 2);
+        assert_eq!(done.transcript.model, None);
+
+        let failed = Live::start_with(
+            fake("echo 'what the user said' >&2; exit 1"),
+            Arc::new(Mutex::new(vec![0.1_f32; 320])),
+            kind(),
+        )
+        .unwrap()
+        .finish_within(&wav(&[0.1; 320]), Duration::from_secs(5))
+        .unwrap_err()
+        .to_string();
+        assert!(!failed.contains("user said"), "{failed}");
+    }
+
     #[test]
     fn dropping_an_unfinished_stream_stops_the_helper() {
-        let live = Live::start_with(fake("sleep 30"), Arc::new(Mutex::new(Vec::new()))).unwrap();
+        let live = Live::start_with(fake("sleep 30"), Arc::new(Mutex::new(Vec::new())), Kind::Apple).unwrap();
         let started = Instant::now();
         drop(live);
         assert!(started.elapsed() < Duration::from_secs(2));

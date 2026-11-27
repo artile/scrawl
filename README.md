@@ -840,6 +840,34 @@ speech model isn't installed yet, or it takes too long, the recording is transcr
 usual; the log says which (`Live transcription: …`). Hex and iPhone recordings are unaffected.
 `scrawl reprocess <bundle> --out … --bench 1 --live-speed 1` replays a bundle's audio through it.
 
+### Your own model while recording (command, fork branch `live-command-transcriber`)
+
+```json
+{
+  "transcriber": "command",
+  "transcribeCommand": ["/Users/me/bin/stt-scrawl", "{audio}"],
+  "liveTranscribeCommand": ["/Users/me/bin/stt-scrawl-live"]
+}
+```
+
+With `liveTranscribeCommand` set (and the command transcriber chosen), a Mac recording starts that
+program when it starts and writes the microphone to its stdin as raw 16 kHz mono 16-bit
+little-endian PCM, about every 160 ms, exactly the samples `audio.wav` will hold. At finish Scrawl
+sends the samples it hasn't had yet, closes stdin and waits up to 20 s for the end. The program
+prints one JSON object per line, the protocol of `scrawl-helper transcribe-stream`:
+
+- `{"ready":true,"model":"…"}` once its model is loaded (`model` optional);
+- `{"segment":{"t0":…,"t1":…,"text":"…"},"words":[{"t0":…,"t1":…,"text":"…"}]}` for final text
+  (milliseconds from the first sample; without `words` the times are spread and marked estimated);
+- `{"partial":{"t0":…,"t1":…,"text":"…"}}` for text that may still change (only timed, for the log);
+- `{"done":true,"samples":N}` after stdin ends, `N` the number of samples it read.
+
+The final segments are the transcript (`"source": "command:<file name>"`), as with Apple's live
+stream; `transcribeCommand` doesn't run. If the program fails, never says ready, reports another
+sample count or takes too long, `transcribeCommand` transcribes the recording as before (and Apple
+Speech if that fails too). Its stderr is discarded and nothing it prints reaches the log. The log
+line `Live transcription: …` gives the tail time and when the first partial and result came.
+
 ## Helper
 
 `scrawl-helper` is a small Swift executable built by `build.rs` from `helper/` and shipped inside

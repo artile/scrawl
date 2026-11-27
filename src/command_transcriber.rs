@@ -85,6 +85,28 @@ impl std::fmt::Display for Unusable {
 
 impl std::error::Error for Unusable {}
 
+/// Why there is no live command (`liveTranscribeCommand`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveUnusable {
+    Missing,
+    NotAList,
+    NotAbsolute,
+    Unsupported,
+}
+
+impl std::fmt::Display for LiveUnusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "liveTranscribeCommand is not set",
+            Self::NotAList => "liveTranscribeCommand is not a non-empty list of strings",
+            Self::NotAbsolute => "liveTranscribeCommand[0] is not an absolute path",
+            Self::Unsupported => "the live command transcriber only runs on macOS for now",
+        })
+    }
+}
+
+impl std::error::Error for LiveUnusable {}
+
 /// Why a run gave no transcript. `Display` is fixed text, safe to log.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -163,6 +185,34 @@ impl Program {
             },
         };
         Self::new(argv, timeout)
+    }
+
+    /// `liveTranscribeCommand` of the config file at `path`: the program that transcribes while
+    /// recording (`crate::live_transcribe`), or why there is none. Only its own key is read.
+    pub fn live_from(path: &Path) -> Result<Self, LiveUnusable> {
+        let config: Value = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let argv = match config.get("liveTranscribeCommand") {
+            None | Some(Value::Null) => return Err(LiveUnusable::Missing),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(LiveUnusable::NotAList)?,
+            Some(_) => return Err(LiveUnusable::NotAList),
+        };
+        Self::new(argv, None).map_err(|unusable| match unusable {
+            Unusable::NotAbsolute => LiveUnusable::NotAbsolute,
+            Unusable::Unsupported => LiveUnusable::Unsupported,
+            _ => LiveUnusable::NotAList,
+        })
+    }
+
+    /// The program and its arguments, as given (no `{audio}`: the audio comes on stdin).
+    pub fn argv(&self) -> &[String] {
+        &self.argv
     }
 
     /// The file name of `argv[0]`, as in `source: "command:<name>"`.

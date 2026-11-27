@@ -447,6 +447,19 @@
       ],
       "docs": ["README.md#your-own-model-command"]
     },
+    {
+      "id": "live-command-transcriber",
+      "group": "agent",
+      "name": "Your own model while recording",
+      "says": "Streams the microphone to your own program while recording, so finishing waits only for the last words.",
+      "status": "main",
+      "platforms": ["mac"],
+      "added": "2026-11-27",
+      "config": [
+        { "key": "liveTranscribeCommand", "value": "[\"/abs/cmd\"]", "does": "Program fed 16 kHz PCM on stdin" }
+      ],
+      "docs": ["README.md#your-own-model-while-recording-command-fork-branch-live-command-transcriber", "docs/keyframes-and-text.md"]
+    },
 
     {
       "id": "devsite-routing",

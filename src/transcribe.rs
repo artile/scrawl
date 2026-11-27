@@ -139,15 +139,26 @@ pub fn transcribe(wav: Option<&Path>, audio: Option<&RecordedAudio>) -> Transcri
     };
     let live = audio.live.take();
     let engine = Engine::preferred();
+    // A live command stream stands in for `transcribeCommand`; Apple's for Apple.
+    let (live_command, live_apple) = match live {
+        Some(live) if matches!(live.kind(), crate::live_transcribe::Kind::Command(_)) => {
+            (Some(live), None)
+        }
+        other => (None, other),
+    };
     run(
         engine,
         || match engine {
             Engine::Apple => Ok(None),
             Engine::Hex => try_hex(audio),
-            Engine::Command => try_command(wav, audio),
+            Engine::Command => match live_command.and_then(|live| finish_live(live, audio)) {
+                Some(transcript) => Ok(Some(transcript)),
+                None => try_command(wav, audio),
+            },
         },
         || {
-            live.and_then(|live| finish_live(live, audio))
+            live_apple
+                .and_then(|live| finish_live(live, audio))
                 .unwrap_or_else(|| apple(wav))
         },
     )
@@ -160,12 +171,20 @@ fn finish_live(
 ) -> Option<TranscriptData> {
     match live.finish(&audio.wav_bytes) {
         Ok(done) => {
+            let at = |event: Option<(u64, u64)>| {
+                event.map_or("none".to_owned(), |(wall, audio)| {
+                    format!("at {wall} ms (audio to {audio} ms)")
+                })
+            };
             crate::capture::scrawl_log(format!(
-                "Live transcription: {} words, {} of {} ms streamed, tail {} ms",
+                "Live transcription: {} words, {} of {} ms streamed, tail {} ms, ready {}, first partial {}, first result {}",
                 done.transcript.words.len(),
                 done.streamed_samples as u64 * 1_000 / 16_000,
                 audio.duration_ms,
-                done.tail_ms
+                done.tail_ms,
+                done.ready_ms.map_or("never".to_owned(), |ms| format!("at {ms} ms")),
+                at(done.first_partial),
+                at(done.first_result),
             ));
             Some(done.transcript)
         }

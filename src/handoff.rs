@@ -822,6 +822,12 @@ pub fn transcribe_command()
     crate::command_transcriber::Program::load_from(&default_config_path())
 }
 
+/// The configured live command (`liveTranscribeCommand`), read fresh from the config file.
+pub fn live_transcribe_command()
+-> Result<crate::command_transcriber::Program, crate::command_transcriber::LiveUnusable> {
+    crate::command_transcriber::Program::live_from(&default_config_path())
+}
+
 /// Whether the native AppKit + Metal recording pill is enabled (`SCRAWL_NATIVE_PILL` or
 /// `nativePill` in `config.json`, default `true`). macOS only: elsewhere the GPUI capsule draws.
 pub fn native_pill() -> bool {
