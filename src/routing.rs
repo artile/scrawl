@@ -118,20 +118,21 @@ pub fn is_loopback_host(host: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Browser {
-    /// Chrome, Brave, Arc, Edge, Vivaldi, Chromium: `URL of active tab of front window`.
+    /// Chrome, Brave, Arc, Edge, Vivaldi, Chromium, Ardia: `URL of active tab of front window`.
     Chromium,
     /// Safari: `URL of current tab of front window`.
     Safari,
 }
 
 pub fn browser_kind(bundle_id: &str) -> Option<Browser> {
-    const CHROMIUM: [&str; 6] = [
+    const CHROMIUM: [&str; 7] = [
         "com.google.chrome",
         "com.brave.browser",
         "company.thebrowser.browser",
         "com.microsoft.edgemac",
         "com.vivaldi.vivaldi",
         "org.chromium.chromium",
+        "com.ardia.browser",
     ];
     let id = bundle_id.to_ascii_lowercase();
     if id == "com.apple.safari" || id == "com.apple.safaritechnologypreview" {
@@ -649,6 +650,7 @@ mod tests {
             browser_kind("company.thebrowser.Browser"),
             Some(Browser::Chromium)
         );
+        assert_eq!(browser_kind("com.ardia.browser"), Some(Browser::Chromium));
         assert_eq!(browser_kind("com.apple.Safari"), Some(Browser::Safari));
         assert_eq!(browser_kind("com.mitchellh.ghostty"), None);
         assert_eq!(browser_kind("com.google.Chromecast"), None);

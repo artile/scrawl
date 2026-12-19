@@ -262,7 +262,7 @@ A capture that ends with a browser in front showing a project's dev site goes st
 project's OpenCode session, the same way iPhone recordings do. It is still copied to the clipboard.
 The island says "Sending to SCRAWL…", then "Sent to SCRAWL", or "Copied · couldn't reach SCRAWL"
 when OpenCode didn't take it (the app retries it, as for iPhone recordings). Window captures use the
-captured window's app instead of the one in front. Brave, Chrome, Arc, Edge, Vivaldi, Chromium, and
+captured window's app instead of the one in front. Brave, Chrome, Arc, Edge, Vivaldi, Chromium, Ardia, and
 Safari work; macOS asks once whether Scrawl may control the browser, so it can read the tab's
 address. If you decline, captures stay on the clipboard.
 
